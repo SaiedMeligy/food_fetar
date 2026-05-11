@@ -3,10 +3,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../logic/group_order_cubit.dart';
+import '../../logic/group_order_state.dart';
 import 'manual_menu_entry_view.dart';
 import 'members_management_view.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:animate_do/animate_do.dart';
+import 'package:quickalert/quickalert.dart';
 import 'package:uuid/uuid.dart';
 import '../../data/models/store_profile_model.dart';
 import '../../data/models/menu_item_model.dart';
@@ -145,15 +147,8 @@ class _CreateGroupOrderViewState extends State<CreateGroupOrderView> {
       restaurantId: _selectedRestaurant?.id,
       initialMenu: menu,
     );
-    // In a real app, you'd pass the menu here
 
-    if (_storeImage != null) {
-      cubit.updateStoreImage(storeName, _storeImage!);
-    }
-    if (_menuImage != null) {
-      cubit.updateStoreMenuImage(storeName, _menuImage!);
-    }
-    if (mounted) {
+    if (mounted && cubit.state is GroupOrderLoaded) {
       Navigator.pop(context);
     }
   }
@@ -205,12 +200,28 @@ class _CreateGroupOrderViewState extends State<CreateGroupOrderView> {
           style: GoogleFonts.rubik(color: Colors.white, fontWeight: FontWeight.bold),
         ),
       ),
-      body: SingleChildScrollView(
-        child: Padding(
-          padding: const EdgeInsets.all(24.0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
+      body: BlocListener<GroupOrderCubit, GroupOrderState>(
+        listener: (context, state) {
+          if (state is GroupOrderError) {
+            QuickAlert.show(
+              context: context,
+              type: QuickAlertType.error,
+              title: 'خطأ',
+              text: state.message,
+              confirmBtnText: 'موافق',
+              confirmBtnColor: Colors.redAccent,
+              backgroundColor: const Color(0xFF2A2A2A),
+              titleColor: Colors.white,
+              textColor: Colors.white70,
+            );
+          }
+        },
+        child: SingleChildScrollView(
+          child: Padding(
+            padding: const EdgeInsets.all(24.0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
               // Store Image
               Center(
                 child: FadeInDown(
@@ -342,6 +353,7 @@ class _CreateGroupOrderViewState extends State<CreateGroupOrderView> {
           ),
         ),
       ),
+    ),
     );
   }
 }

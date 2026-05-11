@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter_bloc/flutter_bloc.dart';
+import 'package:dio/dio.dart';
+import 'package:fluttertoast/fluttertoast.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../data/models/group_order_model.dart';
@@ -17,7 +19,7 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
   StreamSubscription? _orderSub;
 
   Map<String, StoreProfileModel> _storeProfilesCache = {};
-  List<String> _recentStoresCache = [];
+  List<StoreProfileModel> _recentStoresCache = [];
   List<GroupOrderModel> _activeOrdersCache = [];
   String? _currentUserName;
 
@@ -166,15 +168,34 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
 
   Future<void> refreshOrderDetails() async {
     if (state is GroupOrderLoaded) {
+      // Skip polling update if we just did a manual update in the last 6 seconds
+      if (_lastManualUpdateTime != null && 
+          DateTime.now().difference(_lastManualUpdateTime!) < const Duration(seconds: 6)) {
+        return;
+      }
+
       final order = (state as GroupOrderLoaded).order;
       final intOrderId = int.tryParse(order.id);
       if (intOrderId == null) return;
 
       try {
+        emit((state as GroupOrderLoaded).copyWith(isRefreshing: true));
         final updatedOrder = await _repo.getOrderDetails(intOrderId);
-        emit((state as GroupOrderLoaded).copyWith(order: updatedOrder));
+        
+        // Safety: If the server returns empty users but we know we have members, 
+        // don't overwrite local state yet (server might be lagging)
+        if (updatedOrder.members.isEmpty && order.members.isNotEmpty) {
+          print("⚠️ Server returned empty members, ignoring to prevent disappearance");
+          emit((state as GroupOrderLoaded).copyWith(isRefreshing: false));
+          return;
+        }
+
+        emit((state as GroupOrderLoaded).copyWith(order: updatedOrder, isRefreshing: false));
       } catch (e) {
         print("❌ Error refreshing details: $e");
+        if (state is GroupOrderLoaded) {
+          emit((state as GroupOrderLoaded).copyWith(isRefreshing: false));
+        }
       }
     }
   }
@@ -208,10 +229,15 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
   Future<void> _refreshCaches() async {
     final profiles = await _repo.getAllStoreProfiles();
     _storeProfilesCache = profiles.fold<Map<String, StoreProfileModel>>({}, (map, p) => map..[p.name] = p);
-    _recentStoresCache = profiles.map((p) => p.name).toList();
+    _recentStoresCache = profiles;
   }
 
+  DateTime? _lastManualUpdateTime;
   Timer? _pollingTimer;
+
+  void _markManualUpdate() {
+    _lastManualUpdateTime = DateTime.now();
+  }
 
   void _startOrderStreaming(String orderId) {
     _orderSub?.cancel();
@@ -229,7 +255,12 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
       }
     }, onError: (e) {
       if (state is! GroupOrderLoaded) {
-        emit(GroupOrderError("خطأ في الاتصال: $e"));
+        emit(GroupOrderError(
+          "خطأ في الاتصال: ${_getErrorMessage(e)}",
+          recentStores: _recentStoresCache,
+          storeProfiles: _storeProfilesCache,
+          activeOrders: _activeOrdersCache,
+        ));
       }
     });
 
@@ -263,8 +294,41 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
     ));
     try {
       int? apiOrderId;
-      if (restaurantId != null) {
-        apiOrderId = await _repo.createOrderApi(restaurantId);
+      int? finalRestaurantId = restaurantId;
+
+      if (finalRestaurantId == null) {
+        // Create new restaurant on the server
+        try {
+          finalRestaurantId = await _repo.createRestaurant({
+            'name': storeName,
+            'address': 'بدون عنوان',
+            'mobile': '0000000000',
+            'status': true,
+            'sort': 1,
+          });
+        } catch (e) {
+          emit(GroupOrderError(
+            "فشل إنشاء المطعم على السيرفر: ${_getErrorMessage(e)}",
+            recentStores: _recentStoresCache,
+            storeProfiles: _storeProfilesCache,
+            activeOrders: _activeOrdersCache,
+          ));
+          return; // STOP HERE as requested
+        }
+      }
+
+      if (finalRestaurantId != null) {
+        try {
+          apiOrderId = await _repo.createOrderApi(finalRestaurantId);
+        } catch (e) {
+          emit(GroupOrderError(
+            "فشل إنشاء الطلب على السيرفر: ${_getErrorMessage(e)}",
+            recentStores: _recentStoresCache,
+            storeProfiles: _storeProfilesCache,
+            activeOrders: _activeOrdersCache,
+          ));
+          return; // STOP HERE
+        }
       }
 
       final profile = await _repo.getStoreProfile(storeName);
@@ -272,12 +336,13 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
       final initialMembers = profile?.savedMembers ?? [];
 
       if (profile == null) {
-        await _repo.saveStoreProfile(StoreProfileModel(id: restaurantId, name: storeName, savedMenu: menu));
+        await _repo.saveStoreProfile(StoreProfileModel(id: finalRestaurantId, name: storeName, savedMenu: menu));
         await _refreshCaches();
       }
 
       final order = GroupOrderModel(
         id: apiOrderId?.toString() ?? _uuid.v4(),
+        restaurantId: finalRestaurantId?.toString(),
         storeName: storeName,
         storeMenu: menu,
         members: initialMembers,
@@ -296,7 +361,12 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
       
       _startOrderStreaming(order.id);
     } catch (e) {
-      emit(GroupOrderError("فشل إنشاء الطلب: $e"));
+      emit(GroupOrderError(
+        "فشل العملية: ${_getErrorMessage(e)}",
+        recentStores: _recentStoresCache,
+        storeProfiles: _storeProfilesCache,
+        activeOrders: _activeOrdersCache,
+      ));
     }
   }
 
@@ -335,6 +405,31 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
     if (state is GroupOrderLoaded) {
       final order = (state as GroupOrderLoaded).order;
       final newItem = MenuItemModel(id: _uuid.v4(), name: name, price: price);
+      
+      print("➕ Attempting to add menu item. Restaurant ID: ${order.restaurantId}");
+      
+      try {
+        final intRestaurantId = int.tryParse(order.restaurantId ?? '');
+        if (intRestaurantId != null) {
+          print("📡 Calling API to add menu item. Including restaurant_id $intRestaurantId");
+          await _repo.addMenu({
+            'restaurant_id': intRestaurantId,
+            'menu_category_id': 1,
+            'name': name,
+            'description': 'بدون وصف',
+            'price': price,
+            'status': true,
+            'sort': 1,
+          });
+          Fluttertoast.showToast(msg: "تم إضافة الوجبة للسيرفر بنجاح ✅");
+        } else {
+          print("⚠️ Skipping API call: restaurantId is null or invalid");
+        }
+      } catch (e) {
+        print("❌ Failed to add menu item to API: $e");
+      }
+
+      _markManualUpdate();
       final updatedMenu = List<MenuItemModel>.from(order.storeMenu)..add(newItem);
       
       await _repo.updateOrderMenu(order.id, updatedMenu.map((e) => e.toJson()).toList());
@@ -369,6 +464,26 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
     if (state is GroupOrderLoaded) {
       final order = (state as GroupOrderLoaded).order;
       
+      _markManualUpdate();
+      // API Sync: Try to update on server if ID is numeric
+      final intItemId = int.tryParse(itemId);
+      final intRestaurantId = int.tryParse(order.restaurantId ?? '');
+      
+      if (intItemId != null && intRestaurantId != null) {
+        try {
+          await _repo.updateMenu(intItemId, {
+            'restaurant_id': intRestaurantId,
+            'name': newName,
+            'price': newPrice,
+            'description': 'تم التحديث',
+            'status': true,
+          });
+          Fluttertoast.showToast(msg: "تم تحديث الوجبة بنجاح ✅");
+        } catch (e) {
+          print("❌ API Error updating menu item: $e");
+        }
+      }
+
       final updatedMenu = order.storeMenu.map((item) => item.id == itemId ? item.copyWith(name: newName, price: newPrice) : item).toList();
       await _repo.updateOrderMenu(order.id, updatedMenu.map((e) => e.toJson()).toList());
       
@@ -389,6 +504,20 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
   Future<void> removeMenuItem(String itemId) async {
     if (state is GroupOrderLoaded) {
       final order = (state as GroupOrderLoaded).order;
+
+      _markManualUpdate();
+      // API Sync: Try to delete from server if ID is numeric
+      final intItemId = int.tryParse(itemId);
+
+      if (intItemId != null) {
+        try {
+          await _repo.deleteMenu(intItemId);
+          Fluttertoast.showToast(msg: "تم حذف الوجبة من السيرفر ✅");
+        } catch (e) {
+          print("❌ API Error deleting menu item: $e");
+        }
+      }
+
       final updatedMenu = order.storeMenu.where((i) => i.id != itemId).toList();
       await _repo.updateOrderMenu(order.id, updatedMenu.map((e) => e.toJson()).toList());
       
@@ -438,11 +567,17 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
       } catch (e) {
         print("❌ Failed to save member to DB: $e");
         // We could revert optimistic update here if needed
-        emit(GroupOrderError("تعذر حفظ الشخص في قاعدة البيانات: $e"));
+        emit(GroupOrderError(
+          "تعذر حفظ الشخص في قاعدة البيانات: ${_getErrorMessage(e)}",
+          recentStores: _recentStoresCache,
+          storeProfiles: _storeProfilesCache,
+          activeOrders: _activeOrdersCache,
+        ));
       }
     }
   }
   Future<void> assignItemToMember(String memberId, MenuItemModel item) async {
+    _markManualUpdate();
     if (state is GroupOrderLoaded) {
       final order = (state as GroupOrderLoaded).order;
       // Optimistic UI Update
@@ -459,28 +594,30 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
         }
         
         updatedMembers[memberIndex] = updatedMembers[memberIndex].copyWith(orderedItems: memberItems);
-        emit((state as GroupOrderLoaded).copyWith(order: order.copyWith(members: updatedMembers)));
-      }
+        final updatedOrder = order.copyWith(members: updatedMembers);
+        emit((state as GroupOrderLoaded).copyWith(order: updatedOrder));
 
-      // Backend Sync
-      final member = updatedMembers.firstWhere((m) => m.id == memberId);
-      
-      // REAL API SYNC: If order ID is numeric, sync with backend
-      final intOrderId = int.tryParse(order.id);
-      final intItemId = int.tryParse(item.id);
-      if (intOrderId != null && intItemId != null) {
-        try {
-          await _repo.addItemToOrder(intOrderId, intItemId, 1); // Increment by 1
-        } catch (e) {
-          print("❌ API Error adding item: $e");
+        // Backend Sync inside the check
+        final member = updatedMembers[memberIndex];
+        
+        // REAL API SYNC: If order ID is numeric, sync with backend
+        final intOrderId = int.tryParse(order.id);
+        final intItemId = int.tryParse(item.id);
+        if (intOrderId != null && intItemId != null) {
+          try {
+            await _repo.addItemToOrder(intOrderId, intItemId, 1); // Increment by 1
+          } catch (e) {
+            print("❌ API Error adding item: $e");
+          }
         }
-      }
 
-      await _repo.updateMember(memberId, {'ordered_items': member.orderedItems.map((e) => e.toJson()).toList()});
+        await _repo.updateMember(memberId, {'ordered_items': member.orderedItems.map((e) => e.toJson()).toList()});
+      }
     }
   }
 
   Future<void> updateMemberItemQuantity(String memberId, String itemId, int newQuantity) async {
+    _markManualUpdate();
     if (state is GroupOrderLoaded) {
       final order = (state as GroupOrderLoaded).order;
       
@@ -492,43 +629,42 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
         int itemIndex = memberItems.indexWhere((i) => i.id == itemId || i.name == itemId);
         
         if (itemIndex >= 0) {
+          final targetItem = memberItems[itemIndex];
           if (newQuantity <= 0) {
             memberItems.removeAt(itemIndex);
           } else {
-            memberItems[itemIndex] = memberItems[itemIndex].copyWith(quantity: newQuantity);
+            memberItems[itemIndex] = targetItem.copyWith(quantity: newQuantity);
           }
           
           updatedMembers[memberIndex] = updatedMembers[memberIndex].copyWith(orderedItems: memberItems);
           emit((state as GroupOrderLoaded).copyWith(order: order.copyWith(members: updatedMembers)));
           
+          _markManualUpdate();
           // Backend Sync
-          
-          // REAL API SYNC: Update quantity via API
           final intOrderId = int.tryParse(order.id);
-          
-          // CRITICAL: We need the original PRODUCT ID, not the order-item relation ID.
-          // We try to find the matching item in the store menu by name.
           int? resolvedProductId = int.tryParse(itemId);
           
-          if (itemIndex >= 0) {
-            final itemName = memberItems[itemIndex].name;
-            final menuItem = order.storeMenu.firstWhere(
-              (mi) => mi.name == itemName,
-              orElse: () => const MenuItemModel(id: '', name: '', price: 0),
-            );
-            if (menuItem.id.isNotEmpty) {
-              resolvedProductId = int.tryParse(menuItem.id);
-            }
+          final itemName = targetItem.name;
+          final menuItem = order.storeMenu.firstWhere(
+            (mi) => mi.name == itemName,
+            orElse: () => const MenuItemModel(id: '', name: '', price: 0),
+          );
+          
+          if (menuItem.id.isNotEmpty) {
+            resolvedProductId = int.tryParse(menuItem.id);
           }
 
           if (intOrderId != null && resolvedProductId != null) {
             try {
-              if (newQuantity <= 0) {
-                // If it's a delete, the server might expect the PRODUCT ID or RELATION ID.
-                // Based on user feedback, we use the same "Add" logic for updates.
+              // Decide whether to use editOrderItem (increment/decrement) or updateOrderItem (direct set)
+              final oldQuantity = targetItem.quantity;
+              if (newQuantity == oldQuantity + 1) {
+                await _repo.editOrderItem(intOrderId, resolvedProductId, "increment");
+              } else if (newQuantity == oldQuantity - 1 && newQuantity >= 0) {
+                await _repo.editOrderItem(intOrderId, resolvedProductId, "decrement");
+              } else if (newQuantity <= 0) {
                 await _repo.deleteOrderItem(intOrderId, resolvedProductId);
               } else {
-                // 🔥 Use the ADD endpoint with new count as requested
                 await _repo.updateOrderItem(intOrderId, resolvedProductId, newQuantity);
               }
             } catch (e) {
@@ -579,6 +715,16 @@ class GroupOrderCubit extends Cubit<GroupOrderState> {
     buffer.writeln("----------------------------");
     buffer.writeln("💵 الإجمالي النهائي: ${order.totalOrderCost} ر.س");
     return buffer.toString();
+  }
+
+  String _getErrorMessage(dynamic e) {
+    if (e is DioException) {
+      if (e.response?.data is Map && e.response?.data['message'] != null) {
+        return e.response?.data['message'];
+      }
+      return e.message ?? "حدث خطأ غير متوقع";
+    }
+    return e.toString();
   }
 
   @override

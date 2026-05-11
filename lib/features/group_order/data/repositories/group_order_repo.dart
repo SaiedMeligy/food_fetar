@@ -34,17 +34,34 @@ class GroupOrderRepo {
 
   Future<List<StoreProfileModel>> getAllStoreProfiles() async {
     try {
+      print("📡 Fetching all restaurants...");
       final response = await _apiService.get(ApiEndpoints.restaurants);
+      print("📥 Restaurants Response: ${response.statusCode}");
+      
       if (response.statusCode == 200) {
-        return (response.data as List).map((json) {
+        final data = response.data;
+        List<dynamic> list = [];
+        
+        if (data is List) {
+          list = data;
+        } else if (data is Map && data.containsKey('data')) {
+          list = data['data'] as List;
+        } else if (data is Map && data.containsKey('restaurants')) {
+          list = data['restaurants'] as List;
+        }
+
+        final profiles = list.map((json) {
           return StoreProfileModel(
             id: json['id'],
             name: json['name'],
           );
         }).toList();
+        
+        print("✅ Found ${profiles.length} restaurants");
+        return profiles;
       }
     } catch (e) {
-      // Fallback to local if API fails or not implemented
+      print("❌ Error fetching restaurants: $e");
     }
     return _storeProfiles.values.toList();
   }
@@ -61,6 +78,31 @@ class GroupOrderRepo {
     _storeProfiles.remove(name);
   }
 
+  Future<int> createRestaurant(Map<String, dynamic> data) async {
+    final token = _prefs.getString('token');
+    final response = await _apiService.post(
+      ApiEndpoints.restaurants,
+      data: data,
+      headers: token != null ? {'Authorization': 'Bearer $token'} : null,
+    );
+    if (response.statusCode == 200 || response.statusCode == 201) {
+      return response.data['restaurant']['id'] ?? 0;
+    }
+    throw Exception('فشل إنشاء المطعم');
+  }
+
+  Future<void> updateRestaurant(int id, Map<String, dynamic> data) async {
+    final token = _prefs.getString('token');
+    final response = await _apiService.put(
+      ApiEndpoints.restaurant(id),
+      data: data,
+      headers: token != null ? {'Authorization': 'Bearer $token'} : null,
+    );
+    if (response.statusCode != 200) {
+      throw Exception('فشل تحديث المطعم');
+    }
+  }
+
   Future<List<MenuItemModel>> getRestaurantMenu(int id) async {
     print("📡 Fetching menu for restaurant ID: $id");
     try {
@@ -69,16 +111,28 @@ class GroupOrderRepo {
       print("📥 API Response Data: ${response.data}");
 
       if (response.statusCode == 200) {
-        final Map<String, dynamic> data = Map<String, dynamic>.from(response.data);
         final List<MenuItemModel> allItems = [];
+        final dynamic rawData = response.data;
         
-        data.forEach((category, items) {
-          if (items is List) {
-            for (var itemJson in items) {
-              allItems.add(MenuItemModel.fromJson(Map<String, dynamic>.from(itemJson)));
+        if (rawData is List) {
+          // Flat list of items
+          for (var item in rawData) {
+            if (item is Map) {
+              allItems.add(MenuItemModel.fromJson(Map<String, dynamic>.from(item)));
             }
           }
-        });
+        } else if (rawData is Map) {
+          // Categorized items
+          rawData.forEach((category, items) {
+            if (items is List) {
+              for (var itemJson in items) {
+                if (itemJson is Map) {
+                  allItems.add(MenuItemModel.fromJson(Map<String, dynamic>.from(itemJson)));
+                }
+              }
+            }
+          });
+        }
         
         print("✅ Parsed ${allItems.length} items from menu");
         return allItems;
@@ -91,6 +145,41 @@ class GroupOrderRepo {
     }
   }
 
+  Future<void> addMenu(Map<String, dynamic> data) async {
+    final token = _prefs.getString('token');
+    final response = await _apiService.post(
+      ApiEndpoints.menuAdd,
+      data: data,
+      headers: token != null ? {'Authorization': 'Bearer $token'} : null,
+    );
+    if (response.statusCode != 200 && response.statusCode != 201) {
+      throw Exception('فشل إضافة الصنف للقائمة');
+    }
+  }
+
+  Future<void> updateMenu(int id, Map<String, dynamic> data) async {
+    final token = _prefs.getString('token');
+    final response = await _apiService.put(
+      ApiEndpoints.menu(id),
+      data: data,
+      headers: token != null ? {'Authorization': 'Bearer $token'} : null,
+    );
+    if (response.statusCode != 200 && response.statusCode != 201) {
+      throw Exception('فشل تحديث الصنف');
+    }
+  }
+
+  Future<void> deleteMenu(int id) async {
+    final token = _prefs.getString('token');
+    final response = await _apiService.delete(
+      ApiEndpoints.menu(id),
+      headers: token != null ? {'Authorization': 'Bearer $token'} : null,
+    );
+    if (response.statusCode != 200 && response.statusCode != 201) {
+      throw Exception('فشل حذف الصنف');
+    }
+  }
+
   // ── Real API Orders ──
 
   Future<int> createOrderApi(int restaurantId) async {
@@ -99,7 +188,10 @@ class GroupOrderRepo {
       data: {'restaurant_id': restaurantId},
     );
     if (response.statusCode == 200 || response.statusCode == 201) {
-      return response.data['id'];
+      final data = response.data;
+      if (data['id'] != null) return data['id'];
+      if (data['order'] != null && data['order']['id'] != null) return data['order']['id'];
+      return 0;
     }
     throw Exception('فشل إنشاء الطلب');
   }
@@ -107,8 +199,9 @@ class GroupOrderRepo {
   Future<void> addItemToOrder(int orderId, int itemId, int count) async {
     final token = _prefs.getString('token');
     final response = await _apiService.post(
-      ApiEndpoints.orderItems(orderId),
+      ApiEndpoints.orderAddItem,
       data: {
+        'order_id': orderId,
         'item_id': itemId,
         'count': count,
       },
@@ -122,8 +215,9 @@ class GroupOrderRepo {
   Future<void> updateOrderItem(int orderId, int itemId, int count) async {
     final token = _prefs.getString('token');
     final response = await _apiService.post(
-      ApiEndpoints.orderItems(orderId),
+      ApiEndpoints.orderUpdateItem,
       data: {
+        'order_id': orderId,
         'item_id': itemId,
         'count': count,
       },
@@ -136,12 +230,48 @@ class GroupOrderRepo {
 
   Future<void> deleteOrderItem(int orderId, int itemId) async {
     final token = _prefs.getString('token');
-    final response = await _apiService.delete(
-      ApiEndpoints.orderItemAction(orderId, itemId),
+    final response = await _apiService.post(
+      ApiEndpoints.orderDeleteItem,
+      data: {
+        'order_id': orderId,
+        'item_id': itemId,
+      },
       headers: token != null ? {'Authorization': 'Bearer $token'} : null,
     );
-    if (response.statusCode != 200) {
+    if (response.statusCode != 200 && response.statusCode != 201) {
       throw Exception('فشل حذف الصنف');
+    }
+  }
+
+  Future<void> editOrderItem(int orderId, int itemId, String type) async {
+    // type should be "increment" or "decrement"
+    final token = _prefs.getString('token');
+    final response = await _apiService.post(
+      ApiEndpoints.orderEditItem,
+      data: {
+        'order_id': orderId,
+        'item_id': itemId,
+        'type': type,
+      },
+      headers: token != null ? {'Authorization': 'Bearer $token'} : null,
+    );
+    if (response.statusCode != 200 && response.statusCode != 201) {
+      throw Exception('فشل تعديل الصنف');
+    }
+  }
+
+  Future<void> bulkOrder(int orderId, List<Map<String, dynamic>> usersData) async {
+    final token = _prefs.getString('token');
+    final response = await _apiService.post(
+      ApiEndpoints.orderBulk,
+      data: {
+        'order_id': orderId,
+        'users_data': usersData,
+      },
+      headers: token != null ? {'Authorization': 'Bearer $token'} : null,
+    );
+    if (response.statusCode != 200 && response.statusCode != 201) {
+      throw Exception('فشل إرسال الطلب المجمع');
     }
   }
 

@@ -6,11 +6,13 @@ import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:animate_do/animate_do.dart';
+import '../../../auth/logic/auth_cubit.dart';
 import '../../data/models/group_member_model.dart';
 import '../../data/models/group_order_model.dart';
 import '../../data/models/menu_item_model.dart';
 import '../../logic/group_order_cubit.dart';
 import '../../logic/group_order_state.dart';
+import 'package:quickalert/quickalert.dart';
 import 'order_summary_view.dart';
 
 class MembersManagementView extends StatefulWidget {
@@ -27,48 +29,97 @@ class _MembersManagementViewState extends State<MembersManagementView> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: const Color(0xFF121212),
-      body: BlocBuilder<GroupOrderCubit, GroupOrderState>(
-        builder: (context, state) {
+      body: BlocListener<GroupOrderCubit, GroupOrderState>(
+        listener: (context, state) {
           if (state is GroupOrderError) {
+            QuickAlert.show(
+              context: context,
+              type: QuickAlertType.error,
+              title: 'خطأ',
+              text: state.message,
+              confirmBtnText: 'موافق',
+              confirmBtnColor: Colors.redAccent,
+              backgroundColor: const Color(0xFF2A2A2A),
+              titleColor: Colors.white,
+              textColor: Colors.white70,
+            );
+          }
+        },
+        child: BlocBuilder<GroupOrderCubit, GroupOrderState>(
+          builder: (context, state) {
+          if (state is GroupOrderError && (state.order == null)) {
             return _buildErrorState(state.message);
           }
-          if (state is! GroupOrderLoaded) {
-            return const Center(child: CircularProgressIndicator(color: Color(0xFFFF6D00)));
+          if (state is! GroupOrderLoaded && state is! GroupOrderError && state is! GroupOrderLoading) {
+             return const Center(child: CircularProgressIndicator(color: Color(0xFFFF6D00)));
           }
 
-          final order = state.order;
-          final storeProfile = state.storeProfiles[order.storeName];
+          final order = state is GroupOrderLoaded 
+              ? state.order 
+              : (state as dynamic).order; // Fallback to cache in state
           
-          // Auto-select first member if none selected
+          if (order == null) {
+             return const Center(child: CircularProgressIndicator(color: Color(0xFFFF6D00)));
+          }
+          final storeProfile = (state as dynamic).storeProfiles[order.storeName];
+          
+          // Auto-select current logged-in user if none selected
           if (_selectedMemberId == null && order.members.isNotEmpty) {
-            _selectedMemberId = order.members.first.id;
+            final authState = context.read<AuthCubit>().state;
+            if (authState is Authenticated) {
+              final me = order.members.indexWhere((m) => m.name == authState.name || m.phoneNumber == authState.phone);
+              if (me != -1) {
+                _selectedMemberId = order.members[me].id;
+              } else {
+                _selectedMemberId = order.members.first.id;
+              }
+            } else {
+              _selectedMemberId = order.members.first.id;
+            }
           }
 
-          return CustomScrollView(
-            physics: const BouncingScrollPhysics(),
-            slivers: [
-              // ── MODERN HEADER ──
-              _buildModernHeader(context, order, storeProfile),
+          return RefreshIndicator(
+            onRefresh: () async {
+              await context.read<GroupOrderCubit>().refreshOrderDetails();
+            },
+            color: const Color(0xFFFF6D00),
+            backgroundColor: const Color(0xFF2A2A2A),
+            child: CustomScrollView(
+              physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+              slivers: [
+                // ── MODERN HEADER ──
+                _buildModernHeader(context, order, storeProfile, state is GroupOrderLoaded ? state.isRefreshing : false),
 
-              // ── MEMBERS ROW (LIVE) ──
-              _buildMembersSection(context, order),
+                if (state is GroupOrderLoaded && state.isRefreshing)
+                  const SliverToBoxAdapter(
+                    child: LinearProgressIndicator(
+                      backgroundColor: Colors.transparent,
+                      color: Color(0xFFFF6D00),
+                      minHeight: 2,
+                    ),
+                  ),
 
-              // ── SELECTED MEMBER'S CART (LIVE QUANTITY) ──
-              _buildMemberCartSection(context, order),
+                // ── MEMBERS ROW (LIVE) ──
+                _buildMembersSection(context, order),
 
-              // ── MENU BENTO GRID ──
-              _buildMenuSection(context, order),
+                // ── SELECTED MEMBER'S CART (LIVE QUANTITY) ──
+                _buildMemberCartSection(context, order),
 
-              const SliverToBoxAdapter(child: SizedBox(height: 120)),
-            ],
+                // ── MENU BENTO GRID ──
+                _buildMenuSection(context, order),
+
+                const SliverToBoxAdapter(child: SizedBox(height: 120)),
+              ],
+            ),
           );
-        },
+          },
+        ),
       ),
       bottomNavigationBar: _buildBottomSummary(context),
     );
   }
 
-  Widget _buildModernHeader(BuildContext context, dynamic order, dynamic profile) {
+  Widget _buildModernHeader(BuildContext context, dynamic order, dynamic profile, bool isRefreshing) {
     return SliverAppBar(
       expandedHeight: 200,
       pinned: true,
@@ -129,6 +180,16 @@ class _MembersManagementViewState extends State<MembersManagementView> {
                       ),
                       const SizedBox(width: 10),
                       Text('رقم الطلب: #${order.id.length > 5 ? order.id.substring(0, 5) : order.id}', style: const TextStyle(color: Colors.white38, fontSize: 12)),
+                      if (isRefreshing) ...[
+                        const SizedBox(width: 12),
+                        const SizedBox(
+                          width: 10,
+                          height: 10,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFFFF6D00)),
+                        ),
+                        const SizedBox(width: 6),
+                        const Text('جاري المزامنة...', style: TextStyle(color: Color(0xFFFF6D00), fontSize: 10, fontWeight: FontWeight.bold)),
+                      ],
                     ],
                   ),
                 ],
@@ -160,16 +221,20 @@ class _MembersManagementViewState extends State<MembersManagementView> {
                 itemCount: order.members.length + 1,
                 itemBuilder: (context, index) {
                   if (index == order.members.length) {
-                    return _buildAddMemberButton(context);
+                    return SizedBox();
+                    // return _buildAddMemberButton(context);
                   }
                   final member = order.members[index];
                   final isSelected = _selectedMemberId == member.id;
-                  
+                  final authState = context.read<AuthCubit>().state;
+                  final bool isMe = (authState is Authenticated) && 
+                                    (member.name == authState.name || member.phoneNumber == authState.phone);
+                        
                   return GestureDetector(
                     onTap: () => setState(() => _selectedMemberId = member.id),
                     child: AnimatedContainer(
                       duration: const Duration(milliseconds: 200),
-                      width: 80,
+                      width: 85,
                       margin: const EdgeInsets.symmetric(horizontal: 5),
                       decoration: BoxDecoration(
                         color: isSelected ? const Color(0xFFFF6D00).withOpacity(0.1) : Colors.transparent,
@@ -182,10 +247,26 @@ class _MembersManagementViewState extends State<MembersManagementView> {
                           CircleAvatar(
                             radius: 25,
                             backgroundColor: isSelected ? const Color(0xFFFF6D00) : const Color(0xFF2A2A2A),
-                            child: Text(member.name[0].toUpperCase(), style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                            child: Text(
+                              member.name.isNotEmpty ? member.name[0].toUpperCase() : '?',
+                              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                            ),
                           ),
                           const SizedBox(height: 6),
-                          Text(member.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: isSelected ? Colors.white : Colors.white60, fontSize: 12)),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                            child: Text(
+                              isMe ? "أنا" : member.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: isSelected ? Colors.white : Colors.white60,
+                                fontSize: 11,
+                                fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+                                fontFamily: 'Rubik'
+                              ),
+                            ),
+                          ),
                         ],
                       ),
                     ),
@@ -370,6 +451,36 @@ class _MembersManagementViewState extends State<MembersManagementView> {
                   ),
                 ),
               ),
+            // Delete button for store menu item
+            Positioned(
+              top: 8,
+              left: 8,
+              child: GestureDetector(
+                onTap: () {
+                  QuickAlert.show(
+                    context: context,
+                    type: QuickAlertType.confirm,
+                    title: 'حذف الوجبة',
+                    text: 'هل أنت متأكد من حذف ${item.name} نهائياً؟',
+                    confirmBtnText: 'حذف',
+                    cancelBtnText: 'إلغاء',
+                    confirmBtnColor: Colors.red,
+                    onConfirmBtnTap: () {
+                      context.read<GroupOrderCubit>().removeMenuItem(item.id);
+                      Navigator.pop(context);
+                    },
+                  );
+                },
+                child: Container(
+                  padding: const EdgeInsets.all(6),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withOpacity(0.4),
+                    shape: BoxShape.circle,
+                  ),
+                  child: const Icon(Icons.delete_outline_rounded, color: Colors.white70, size: 16),
+                ),
+              ),
+            ),
           ],
         ),
       ),

@@ -115,40 +115,45 @@ class _MyAppState extends State<MyApp> {
             scaffoldBackgroundColor: const Color(0xFF1E1E1E),
           ),
           builder: (context, child) {
-            return Directionality(
-              textDirection: TextDirection.rtl,
-              child: child!,
+            return BlocListener<AuthCubit, AuthState>(
+              listener: (context, state) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (state is Unauthenticated) {
+                    navigatorKey.currentState?.pushAndRemoveUntil(
+                      MaterialPageRoute(builder: (_) => const LoginView()),
+                      (route) => false,
+                    );
+                  } else if (state is Authenticated) {
+                    // Only auto-navigate to dashboard if we are at login or root
+                    // to avoid interrupting deep links or existing flows
+                    final currentRoute = ModalRoute.of(navigatorKey.currentContext!)?.settings.name;
+                    if (currentRoute == null || currentRoute == '/') {
+                       navigatorKey.currentState?.pushAndRemoveUntil(
+                        MaterialPageRoute(builder: (_) => GroupOrderDashboard()),
+                        (route) => false,
+                      );
+                    }
+                  }
+                });
+              },
+              child: Directionality(
+                textDirection: TextDirection.rtl,
+                child: child!,
+              ),
             );
           },
-          home: BlocListener<AuthCubit, AuthState>(
-            listener: (context, state) {
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (state is Unauthenticated) {
-                  navigatorKey.currentState?.pushAndRemoveUntil(
-                    MaterialPageRoute(builder: (_) => const LoginView()),
-                    (route) => false,
-                  );
-                } else if (state is Authenticated) {
-                  navigatorKey.currentState?.pushAndRemoveUntil(
-                    MaterialPageRoute(builder: (_) => GroupOrderDashboard()),
-                    (route) => false,
-                  );
-                }
-              });
+          home: BlocBuilder<AuthCubit, AuthState>(
+            builder: (context, state) {
+              if (state is Authenticated) {
+                return GroupOrderDashboard();
+              } else if (state is Unauthenticated || state is AuthError) {
+                return const LoginView();
+              }
+              return const Scaffold(
+                backgroundColor: Color(0xFF1E1E1E),
+                body: Center(child: CircularProgressIndicator(color: Color(0xFFFF6D00))),
+              );
             },
-            child: BlocBuilder<AuthCubit, AuthState>(
-              builder: (context, state) {
-                if (state is Authenticated) {
-                  return GroupOrderDashboard();
-                } else if (state is Unauthenticated || state is AuthError) {
-                  return const LoginView();
-                }
-                return const Scaffold(
-                  backgroundColor: Color(0xFF1E1E1E),
-                  body: Center(child: CircularProgressIndicator(color: Color(0xFFFF6D00))),
-                );
-              },
-            ),
           ),
         ),
       ),

@@ -10,7 +10,7 @@ abstract class GroupOrderState extends Equatable {
 }
 
 class GroupOrderInitial extends GroupOrderState {
-  final List<String> recentStores;
+  final List<StoreProfileModel> recentStores;
   final Map<String, StoreProfileModel> storeProfiles;
   final List<GroupOrderModel> activeOrders;
   
@@ -25,7 +25,7 @@ class GroupOrderInitial extends GroupOrderState {
 }
 
 class GroupOrderLoading extends GroupOrderState {
-  final List<String> recentStores;
+  final List<StoreProfileModel> recentStores;
   final Map<String, StoreProfileModel> storeProfiles;
   final List<GroupOrderModel> activeOrders;
 
@@ -41,10 +41,11 @@ class GroupOrderLoading extends GroupOrderState {
 
 class GroupOrderLoaded extends GroupOrderState {
   final GroupOrderModel order;
-  final List<String> recentStores;
+  final List<StoreProfileModel> recentStores;
   final Map<String, StoreProfileModel> storeProfiles;
   final List<GroupOrderModel> activeOrders;
   final bool isNewOrder;
+  final bool isRefreshing;
 
   const GroupOrderLoaded(
     this.order, {
@@ -52,14 +53,16 @@ class GroupOrderLoaded extends GroupOrderState {
     this.storeProfiles = const {},
     this.activeOrders = const [],
     this.isNewOrder = false,
+    this.isRefreshing = false,
   });
 
   GroupOrderLoaded copyWith({
     GroupOrderModel? order,
-    List<String>? recentStores,
+    List<StoreProfileModel>? recentStores,
     Map<String, StoreProfileModel>? storeProfiles,
     List<GroupOrderModel>? activeOrders,
     bool? isNewOrder,
+    bool? isRefreshing,
   }) {
     return GroupOrderLoaded(
       order ?? this.order,
@@ -67,18 +70,29 @@ class GroupOrderLoaded extends GroupOrderState {
       storeProfiles: storeProfiles ?? this.storeProfiles,
       activeOrders: activeOrders ?? this.activeOrders,
       isNewOrder: isNewOrder ?? this.isNewOrder,
+      isRefreshing: isRefreshing ?? this.isRefreshing,
     );
   }
 
   @override
-  List<Object?> get props => [order, recentStores, storeProfiles, activeOrders, isNewOrder];
+  List<Object?> get props => [order, recentStores, storeProfiles, activeOrders, isNewOrder, isRefreshing];
 }
 
 class GroupOrderError extends GroupOrderState {
   final String message;
+  final GroupOrderModel? order;
+  final List<StoreProfileModel> recentStores;
+  final Map<String, StoreProfileModel> storeProfiles;
+  final List<GroupOrderModel> activeOrders;
 
-  const GroupOrderError(this.message);
+  const GroupOrderError(
+    this.message, {
+    this.order,
+    this.recentStores = const [],
+    this.storeProfiles = const {},
+    this.activeOrders = const [],
+  });
 
   @override
-  List<Object?> get props => [message];
+  List<Object?> get props => [message, order, recentStores, storeProfiles, activeOrders];
 }

@@ -7,6 +7,7 @@ import '../../logic/group_order_cubit.dart';
 import '../../logic/group_order_state.dart';
 import 'create_group_order_view.dart';
 import 'members_management_view.dart';
+import 'package:quickalert/quickalert.dart';
 import '../../../profile/ui/views/profile_view.dart';
 
 class GroupOrderDashboard extends StatelessWidget {
@@ -17,7 +18,6 @@ class GroupOrderDashboard extends StatelessWidget {
     return Scaffold(
       backgroundColor: const Color(0xFF1E1E1E),
       body: BlocListener<GroupOrderCubit, GroupOrderState>(
-        listenWhen: (previous, current) => previous is GroupOrderLoading && current is GroupOrderLoaded,
         listener: (context, state) {
           if (state is GroupOrderLoaded && state.isNewOrder) {
             Navigator.push(context, MaterialPageRoute(builder: (_) => MembersManagementView()));
@@ -26,7 +26,7 @@ class GroupOrderDashboard extends StatelessWidget {
         child: BlocBuilder<GroupOrderCubit, GroupOrderState>(
           builder: (context, state) {
             GroupOrderModel? activeOrder;
-            List<String> recentStores = [];
+            List<StoreProfileModel> recentStores = [];
             Map<String, StoreProfileModel> storeProfiles = {};
             bool isLoading = state is GroupOrderLoading;
             List<GroupOrderModel> activeOrdersList = [];
@@ -44,20 +44,31 @@ class GroupOrderDashboard extends StatelessWidget {
               recentStores = state.recentStores;
               storeProfiles = state.storeProfiles;
               activeOrdersList = state.activeOrders;
+            } else if (state is GroupOrderError) {
+              recentStores = state.recentStores;
+              storeProfiles = state.storeProfiles;
+              activeOrdersList = state.activeOrders;
             }
 
             return Stack(
               children: [
-                CustomScrollView(
-                  physics: const BouncingScrollPhysics(),
-                  slivers: [
-                    _buildAppBar(context, activeOrder),
-                    if (activeOrder != null) _buildActiveOrderCard(context, activeOrder),
+                RefreshIndicator(
+                  onRefresh: () async {
+                    await context.read<GroupOrderCubit>().init();
+                  },
+                  color: const Color(0xFFFF6D00),
+                  backgroundColor: const Color(0xFF2A2A2A),
+                  child: CustomScrollView(
+                    physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+                    slivers: [
+                      _buildAppBar(context, activeOrder),
+                      if (activeOrder != null) _buildActiveOrderCard(context, activeOrder),
 
-                    _buildSectionTitle('المطاعم الأخيرة'),
-                    _buildRecentStoresGrid(context, recentStores, storeProfiles),
-                    const SliverToBoxAdapter(child: SizedBox(height: 100)),
-                  ],
+                      _buildSectionTitle('المطاعم الأخيرة'),
+                      _buildRecentStoresGrid(context, recentStores, storeProfiles),
+                      const SliverToBoxAdapter(child: SizedBox(height: 100)),
+                    ],
+                  ),
                 ),
                 
                 // Subtle Loading Overlay (Not full screen refresh)
@@ -240,7 +251,7 @@ class GroupOrderDashboard extends StatelessWidget {
     );
   }
 
-  Widget _buildRecentStoresGrid(BuildContext context, List<String> stores, Map<String, StoreProfileModel> profiles) {
+  Widget _buildRecentStoresGrid(BuildContext context, List<StoreProfileModel> stores, Map<String, StoreProfileModel> profiles) {
     if (stores.isEmpty) {
       return SliverToBoxAdapter(
         child: Center(
@@ -269,8 +280,8 @@ class GroupOrderDashboard extends StatelessWidget {
         ),
         delegate: SliverChildBuilderDelegate(
           (context, index) {
-            final storeName = stores[index];
-            final profile = profiles[storeName];
+            final profile = stores[index];
+            final storeName = profile.name;
             return _StoreCard(storeName: storeName, profile: profile);
           },
           childCount: stores.length,
